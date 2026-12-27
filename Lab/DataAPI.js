@@ -51,6 +51,134 @@ const database = typeof firebase !== 'undefined' && firebase.database ? firebase
 
 // Background Web Worker 实例
 let syncWorker = null;
+let syncCompletionResolvers = [];
+
+/**
+ * 检查当前客户端是否持有全局编辑锁
+ */
+function canWriteData() {
+    if (window.gGlobalLock && typeof window.gGlobalLock.canEdit === 'function') {
+        return window.gGlobalLock.canEdit();
+    }
+    return false;
+}
+
+/**
+ * 写操作统一守卫：未持有全局锁时阻止修改并提示用户
+ */
+function assertWriteLock() {
+    if (canWriteData()) return true;
+    const msg = '当前为只读模式，请先点击顶部锁图标获取全局编辑锁';
+    if (typeof window.showSentryToast === 'function') {
+        window.showSentryToast(msg, 'warning');
+    } else {
+        alert(msg);
+    }
+    return false;
+}
+
+function syncLockStateToWorker() {
+    if (!syncWorker || !window.gGlobalLock) return;
+    const info = window.gGlobalLock.getLockInfo();
+    syncWorker.postMessage({
+        type: 'SET_LOCK_STATE',
+        hasWriteLock: info.canEdit,
+        sessionId: info.mySessionId,
+        fencingToken: info.fencingToken
+    });
+}
+
+function resolveSyncWaiters() {
+    const waiters = syncCompletionResolvers.splice(0, syncCompletionResolvers.length);
+    waiters.forEach(fn => {
+        try { fn(); } catch (e) {}
+    });
+}
+
+/**
+ * 释放锁前确保本地待同步修改已全部落库
+ */
+async function flushPendingSyncBeforeUnlock() {
+    if (!canWriteData() || !syncWorker) return;
+    if (!flagDailyToolChanged &&
+        pendingToolEdits.size === 0 &&
+        pendingToolDeletions.size === 0 &&
+        pendingTabEdits.size === 0 &&
+        pendingTabDeletions.size === 0) {
+        return;
+    }
+
+    await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+            resolve();
+        }, 5000);
+        syncCompletionResolvers.push(() => {
+            clearTimeout(timer);
+            resolve();
+        });
+        persistLocalAndSync({ forceAll: true });
+    });
+}
+
+/**
+ * 获取锁成功后立即拉取一次云端最新数据，确保基于最新版本开始编辑
+ */
+async function asyncRefreshRemoteAfterLock() {
+    if (!database) return;
+    try {
+        const snapshot = await database.ref('Portal').once('value');
+        const jsonPortal = snapshot.val();
+        if (jsonPortal) {
+            gDialyTools = sanitizeArray(jsonPortal.jsonMustHave);
+            gAppShutterTabs = sanitizeArray(jsonPortal.appShutterTabs);
+            ensureDefaultAppShutterTabs();
+            if (jsonPortal.kanbanTasks) {
+                gKanbanTasks = sanitizeArray(jsonPortal.kanbanTasks);
+            }
+            flagDailyToolChanged = false;
+            pendingToolEdits.clear();
+            pendingToolDeletions.clear();
+            pendingTabEdits.clear();
+            pendingTabDeletions.clear();
+
+            if (window.dbStorage) {
+                await window.dbStorage.saveLocalAppState({
+                    jsonMustHave: gDialyTools,
+                    appShutterTabs: gAppShutterTabs,
+                    kanbanTasks: gKanbanTasks
+                });
+            }
+            updateSaveIconStatus('SYNCED');
+            window.dispatchEvent(new CustomEvent('appDataUpdated'));
+        }
+    } catch (err) {
+        console.error("获取锁后刷新远端数据失败:", err);
+    }
+}
+
+window.canWriteData = canWriteData;
+window.assertWriteLock = assertWriteLock;
+window.flushPendingSyncBeforeUnlock = flushPendingSyncBeforeUnlock;
+window.asyncRefreshRemoteAfterLock = asyncRefreshRemoteAfterLock;
+
+// 监听全局锁状态变化并同步给 Worker
+window.addEventListener('globalLockChanged', () => {
+    syncLockStateToWorker();
+});
+
+// 失去全局锁时清空未提交脏标记并拉取远端权威数据，彻底杜绝覆盖
+window.addEventListener('globalLockLost', () => {
+    flagDailyToolChanged = false;
+    pendingToolEdits.clear();
+    pendingToolDeletions.clear();
+    pendingTabEdits.clear();
+    pendingTabDeletions.clear();
+    syncLockStateToWorker();
+    resolveSyncWaiters();
+    if (syncWorker) {
+        syncWorker.postMessage({ type: 'FETCH_REMOTE' });
+    }
+});
 
 function initSyncWorker() {
     if (syncWorker || typeof Worker === 'undefined') return;
@@ -63,6 +191,9 @@ function initSyncWorker() {
             type: 'INIT_CONFIG',
             config: firebaseConfig
         });
+
+        // 同步当前锁状态给 Worker
+        syncLockStateToWorker();
 
         // 监听 Worker 的状态和数据变动消息
         syncWorker.onmessage = async (e) => {
@@ -81,15 +212,30 @@ function initSyncWorker() {
                     pendingTabDeletions.clear();
                     updateSaveIconStatus('SYNCED');
                 }
+                resolveSyncWaiters();
+            } else if (msg.type === 'SYNC_ABORTED') {
+                resolveSyncWaiters();
+                if (msg.reason === 'LOCK_MISMATCH') {
+                    flagDailyToolChanged = false;
+                    pendingToolEdits.clear();
+                    pendingToolDeletions.clear();
+                    pendingTabEdits.clear();
+                    pendingTabDeletions.clear();
+                    if (syncWorker) {
+                        syncWorker.postMessage({ type: 'FETCH_REMOTE' });
+                    }
+                }
             } else if (msg.type === 'REMOTE_DATA') {
                 await handleRemoteDataUpdate(msg.data);
             }
         };
 
-        // 网络恢复在线时触发 Worker 同步
+        // 网络恢复在线时：仅拉取远端最新数据，严禁在未持锁状态下反向覆盖云端
         window.addEventListener('online', () => {
-            console.log("网络恢复在线，触发 Worker 后台同步...");
-            persistLocalAndSync({ forceAll: true });
+            console.log("网络恢复在线，拉取远端最新数据...");
+            if (syncWorker) {
+                syncWorker.postMessage({ type: 'FETCH_REMOTE' });
+            }
         });
 
     } catch (err) {
@@ -118,11 +264,18 @@ function updateSaveIconStatus(status) {
  * 本地数据持久化并触发 Worker 后台同步
  */
 async function persistLocalAndSync(flags = {}) {
+    if (!canWriteData()) {
+        console.warn('[DataAPI] 未持有全局编辑锁，已拦截本次同步写入');
+        return;
+    }
+
     currentSyncId++;
     const thisSyncId = currentSyncId;
+    const fencingToken = window.gGlobalLock ? window.gGlobalLock.getFencingToken() : 0;
 
     const dataPackage = {
         syncId: thisSyncId,
+        fencingToken: fencingToken,
         jsonMustHave: gDialyTools,
         appShutterTabs: gAppShutterTabs,
         kanbanTasks: gKanbanTasks
@@ -298,6 +451,7 @@ async function handleRemoteDataUpdate(jsonPortal) {
  * 应用快门 Tab 管理方法
  */
 function plusAppShutterTab(tabName) {
+    if (!assertWriteLock()) return null;
     if (!tabName || !tabName.trim()) return null;
     const name = tabName.trim();
     const exists = gAppShutterTabs.some(t => t.name === name);
@@ -326,6 +480,7 @@ function plusAppShutterTab(tabName) {
 }
 
 function removeAppShutterTab(tabId) {
+    if (!assertWriteLock()) return false;
     const tabObj = gAppShutterTabs.find(t => t.id === tabId);
     if (tabId === 'default' || tabId === 'workbench' || tabId === 'kanban' || (tabObj && tabObj.isFixed)) {
         alert('系统默认 Tab 无法删除');
@@ -359,6 +514,7 @@ function removeAppShutterTab(tabId) {
 }
 
 function reorderAppShutterTabs(newTabsArray) {
+    if (!assertWriteLock()) return;
     if (!newTabsArray || !Array.isArray(newTabsArray)) return;
     gAppShutterTabs = newTabsArray;
     gAppShutterTabs.forEach(t => {
@@ -373,6 +529,7 @@ function reorderAppShutterTabs(newTabsArray) {
  * 看板任务管理方法
  */
 function addKanbanTask(title, status = 'todo') {
+    if (!assertWriteLock()) return null;
     if (!title || !title.trim()) return null;
     const task = {
         id: 'task-' + crypto.randomUUID(),
@@ -389,6 +546,7 @@ function addKanbanTask(title, status = 'todo') {
 }
 
 function deleteKanbanTask(taskId) {
+    if (!assertWriteLock()) return false;
     const index = gKanbanTasks.findIndex(t => t.id === taskId);
     if (index !== -1) {
         gKanbanTasks.splice(index, 1);
@@ -400,6 +558,7 @@ function deleteKanbanTask(taskId) {
 }
 
 function updateKanbanTaskStatus(taskId, newStatus) {
+    if (!assertWriteLock()) return false;
     const task = gKanbanTasks.find(t => t.id === taskId);
     if (task) {
         task.status = newStatus;
@@ -412,6 +571,7 @@ function updateKanbanTaskStatus(taskId, newStatus) {
 }
 
 function updateKanbanTaskMemo(taskId, memoText) {
+    if (!assertWriteLock()) return false;
     const task = gKanbanTasks.find(t => t.id === taskId);
     if (task) {
         task.memo = memoText;
@@ -427,6 +587,11 @@ function updateKanbanTaskMemo(taskId, memoText) {
  * 本地优先的加载数据入口
  */
 async function asyncLoadAppData() {
+    // 0. 初始化全局分布式编辑锁（默认只读模式）
+    if (window.gGlobalLock && database) {
+        window.gGlobalLock.init(database);
+    }
+
     // 1. 初始化 Worker
     initSyncWorker();
 
@@ -496,6 +661,7 @@ async function asyncLoadAppData() {
  * 手动保存并同步数据
  */
 async function asyncSaveAppData() {
+    if (!assertWriteLock()) return;
     flagDailyToolChanged = true;
     await persistLocalAndSync({ forceAll: true });
 }
@@ -512,6 +678,7 @@ function normalizeUrl(url) {
  * 添加应用到导航桌面
  */
 function plusDailyTool(jsonTool) {
+    if (!assertWriteLock()) return false;
     const targetUrl = jsonTool.data ? jsonTool.data.url : jsonTool.url;
     const targetNorm = normalizeUrl(targetUrl);
 
@@ -549,6 +716,7 @@ function plusDailyTool(jsonTool) {
  * 更新应用信息
  */
 function updateDailyTool(toolID, updateFields) {
+    if (!assertWriteLock()) return false;
     const tool = gDialyTools.find(t => t.id === toolID);
     if (!tool) return false;
 
@@ -571,6 +739,7 @@ function updateDailyTool(toolID, updateFields) {
  * 从导航桌面移除应用
  */
 function removeDailyTool(toolID) {
+    if (!assertWriteLock()) return false;
     if (!toolID) return false;
 
     pendingToolEdits.delete(toolID);

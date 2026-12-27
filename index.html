@@ -539,9 +539,87 @@
             margin-right: 4px;
             font-size: 9px;
         }
+
+        /* ========================================================= */
+        /* 全局编辑锁（只读 / 编辑）状态样式 */
+        /* ========================================================= */
+        .global-lock-btn {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 30px;
+            height: 30px;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            border: 1px solid transparent;
+            background: transparent;
+            padding: 0;
+        }
+        .global-lock-btn:hover {
+            transform: scale(1.08);
+            background-color: #f3f4f6;
+        }
+        .global-lock-btn.lock-state-editing {
+            background-color: #ecfdf5;
+            border-color: #a7f3d0;
+        }
+        .global-lock-btn.lock-state-other {
+            background-color: #fffbeb;
+            border-color: #fde68a;
+        }
+        .global-lock-btn.lock-state-offline {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+        .global-lock-dot {
+            position: absolute;
+            top: 2px;
+            right: 2px;
+            width: 7px;
+            height: 7px;
+            border-radius: 9999px;
+            display: none;
+        }
+        .global-lock-btn.lock-state-editing .global-lock-dot {
+            display: block;
+            background-color: #10b981;
+            box-shadow: 0 0 0 2px #ecfdf5;
+            animation: lockPulse 2s infinite;
+        }
+        .global-lock-btn.lock-state-other .global-lock-dot {
+            display: block;
+            background-color: #f59e0b;
+            box-shadow: 0 0 0 2px #fffbeb;
+        }
+        @keyframes lockPulse {
+            0%, 100% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.3); opacity: 0.7; }
+        }
+
+        /* 只读模式下统一隐藏或禁用数据修改入口 */
+        body.mode-readonly .bookmark-actions,
+        body.mode-readonly .bookmark-card-add,
+        body.mode-readonly .app-tab-add,
+        body.mode-readonly .app-tab-item .fa-times,
+        body.mode-readonly .kanban-add-row,
+        body.mode-readonly .btn-delete-task,
+        body.mode-readonly .btn-move-status,
+        body.mode-readonly .kanban-memo-editor {
+            display: none !important;
+        }
+        body.mode-readonly #idBTNSaveChange {
+            opacity: 0.35;
+            cursor: not-allowed;
+        }
+        body.mode-readonly #idBTNSaveChange:hover {
+            transform: none;
+            opacity: 0.35;
+        }
     </style>
 </head>
-<body class="bg-gray-100 h-screen flex flex-col">
+<body class="bg-gray-100 h-screen flex flex-col mode-readonly">
     <!-- 顶部应用导航栏 -->
     <header class="bg-white shadow-sm py-2 px-6 flex items-center justify-between border-b border-gray-200 z-20">
         <!-- 左侧 Logo 与标题 -->
@@ -559,6 +637,10 @@
             <svg xmlns="http://www.w3.org/2000/svg" class="btnOutpost" id="idBTNDisplayTodos" width="22" height="22" viewBox="0 0 26 26"><path fill="#4b5563" d="M7.875 0a1 1 0 0 0-.656.375L3.812 4.656l-2.25-1.5A1.014 1.014 0 1 0 .438 4.844l3 2a1 1 0 0 0 1.344-.219l4-5A1 1 0 0 0 7.875 0zM12 3v2h14V3H12zM7.875 9a1 1 0 0 0-.656.375l-3.407 4.281l-2.25-1.5a1.014 1.014 0 1 0-1.125 1.688l3 2a1 1 0 0 0 1.344-.219l4-5A1 1 0 0 0 7.875 9zM12 12v2h14v-2H12zm-4.125 6a1 1 0 0 0-.656.375l-3.407 4.281l-2.25-1.5a1.014 1.014 0 1 0-1.125 1.688l3 2a1 1 0 0 0 1.344-.219l4-5A1 1 0 0 0 7.875 18zM12 21v2h14v-2H12z"/></svg>
             <svg xmlns="http://www.w3.org/2000/svg" class="btnOutpost" id="idBTNDisplayDailyTools" width="22" height="22" viewBox="0 0 24 24"><path fill="#4b5563" d="M18.29 5.706a1.405 1.405 0 0 0-1.987 0L4.716 17.296l1.324-2.65l-2.65-2.649l3.312-3.311l2.65 2.65l1.986-1.988l-3.642-3.642a1.405 1.405 0 0 0-1.987 0L.411 11.004a1.404 1.404 0 0 0 0 1.987l4.305 4.304l.993.993a1.405 1.405 0 0 0 1.987 0L19.285 6.7l-.993-.994Zm-.332 3.647l2.65 2.65l-4.306 4.305a1.404 1.404 0 1 0 1.986 1.986l5.299-5.298a1.404 1.404 0 0 0 0-1.987l-4.305-4.304z"/></svg>
             <svg xmlns="http://www.w3.org/2000/svg" class="btnOutpost" id="idBTNFreshData" width="22" height="22" viewBox="0 0 14 14"><path fill="#4b5563" fill-rule="evenodd" d="M.127 1.85c0-.111.055-.283.294-.506c.241-.225.623-.456 1.148-.663C2.614.27 4.1 0 5.775 0c1.673 0 3.16.269 4.205.681c.525.207.907.438 1.148.663c.24.223.294.395.294.506c0 .111-.055.283-.294.506c-.24.225-.623.456-1.148.663c-1.045.412-2.532.68-4.205.68c-1.674 0-3.161-.268-4.206-.68C1.044 2.812.662 2.58.42 2.356C.18 2.133.126 1.961.126 1.85ZM11.55 3.61a5.75 5.75 0 0 1-1.11.57c-1.225.484-2.874.769-4.664.769c-1.79 0-3.44-.285-4.665-.769A5.747 5.747 0 0 1 0 3.611v2.585c.04.093.118.207.266.342c.248.226.643.458 1.183.666c1.076.414 2.605.683 4.326.683c.451 0 .89-.018 1.31-.053a1.87 1.87 0 0 1 .984-.156c.056-.208.152-.41.294-.598a1.91 1.91 0 0 1 .962-.655c.543-.17 1.117-.126 1.413-.09c.215.026.425.067.628.122a.89.89 0 0 0 .183-.262V3.611ZM1 8.371c1.181.454 2.75.733 4.461.764a1.875 1.875 0 0 0 .356 2.48c.04.214.096.424.166.628l-.208.002C2.585 12.245 0 11.135 0 9.77V7.888c.298.182.636.343 1 .482Zm12.403 2.377l.058.008a.625.625 0 0 1 .29 1.117l-.84.636a.625.625 0 0 1-.876-.122l-.635-.84a.625.625 0 0 1 .585-.997l.16.023a1.955 1.955 0 0 0-2.187-1.757a.625.625 0 0 1-.697-.543V8.27c-.03-.252.05-.42.192-.53a.622.622 0 0 1 .352-.165a3.19 3.19 0 0 1 .782 0a3.205 3.205 0 0 1 2.816 3.172ZM7.484 9.043a.625.625 0 0 1 .876.121l.635.841a.625.625 0 0 1-.584.996l-.161-.022a1.955 1.955 0 0 0 2.187 1.757a.625.625 0 1 1 .153 1.24a3.207 3.207 0 0 1-3.599-3.172l-.057-.008a.625.625 0 0 1-.29-1.118z" clip-rule="evenodd"/></svg>
+            <button type="button" id="idBTNGlobalLock" class="global-lock-btn lock-state-free" aria-label="全局数据编辑锁">
+                <svg id="idBTNGlobalLockIcon" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"><path fill="#4b5563" d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h2c0-1.66 1.34-3 3-3s3 1.34 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2s-2 .9-2 2s.9 2 2 2z"/></svg>
+                <span class="global-lock-dot"></span>
+            </button>
             <svg xmlns="http://www.w3.org/2000/svg" class="btnOutpost" id="idBTNSaveChange" width="22" height="22" viewBox="0 0 24 24"><path fill="#4b5563" d="M12 4a5 5 0 0 0-5 5v2H6c-.78 0-1.805.302-2.62.964C2.598 12.6 2 13.572 2 15c0 1.414.615 2.388 1.42 3.032c.836.67 1.866.968 2.58.968c.973 0 2.239-.015 3.263-.521c.485-.24.9-.585 1.203-1.097c.306-.517.534-1.27.534-2.382v-1.086l-1.5 1.5L8.086 14L12 10.086L15.914 14L14.5 15.414l-1.5-1.5V15c0 1.387-.286 2.51-.812 3.4a4.783 4.783 0 0 1-2.04 1.872C8.674 21 6.979 21 6.056 21H6c-1.168 0-2.638-.452-3.83-1.407C.943 18.613 0 17.086 0 15c0-2.072.903-3.6 2.12-4.589A6.447 6.447 0 0 1 5 9.093V9a7 7 0 0 1 14 0v.093a6.447 6.447 0 0 1 2.88 1.318C23.099 11.401 24 12.928 24 15c0 2.076-.907 3.614-2.205 4.607C20.529 20.575 18.93 21 17.5 21h-4v-2h4c1.07 0 2.221-.325 3.08-.982C21.407 17.386 22 16.424 22 15c0-1.428-.598-2.4-1.38-3.036C19.804 11.302 18.78 11 18 11h-1V9a5 5 0 0 0-5-5Z"/></svg>
             <svg xmlns="http://www.w3.org/2000/svg" class="btnOutpost" id="idBTNSetting" width="22" height="22" viewBox="0 0 48 48"><path fill="none" stroke="#4b5563" stroke-linecap="round" stroke-linejoin="round" stroke-width="4" d="M41.5 10h-6m-8-4v8m0-4h-22m8 14h-8m16-4v8m22-4h-22m20 14h-6m-8-4v8m0-4h-22"/></svg>
         </div>
@@ -574,6 +656,9 @@
                         <h2 class="text-xl font-bold text-gray-800" id="idCurrentFolderTitle">智能工作台</h2>
                         <span class="text-xs font-semibold text-gray-400 bg-gray-200/60 px-2 py-0.5 rounded-full" id="items-count"></span>
                     </div>
+                    <button type="button" id="idGlobalLockBadge" class="text-xs font-semibold px-2.5 py-1 rounded-full border transition-all cursor-pointer bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200/70">
+                        🔒 只读模式 · 点击解锁编辑
+                    </button>
                 </div>
 
                 <!-- 应用分类 Tab 标签栏 -->
@@ -593,6 +678,7 @@
     <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
     <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
     <script src="./js/dbStorage.js"></script>
+    <script src="./js/globalLock.js"></script>
     <script src="./Lab/DataAPI.js"></script>
     <script src="./js/widgets/WidgetManager.js"></script>
     <script src="./js/widgets/CalendarWidget.js"></script>
@@ -699,6 +785,7 @@
             tagTool.querySelector('.bmActionRemove').addEventListener('click', (event) => {
                 event.stopPropagation();
                 event.preventDefault();
+                if (typeof assertWriteLock === 'function' && !assertWriteLock()) return;
                 if (confirm(`确定要移除应用 "${toolTitle}" 吗？`)) {
                     removeDailyTool(tagTool.dataset.toolID);
                     tagTool.remove();
@@ -712,6 +799,7 @@
             tagTool.querySelector(".btnMetaEditor").addEventListener("click", (event) => {
                 event.stopPropagation();
                 event.preventDefault();
+                if (typeof assertWriteLock === 'function' && !assertWriteLock()) return;
 
                 const callbackEditTool = (formDataTool) => {
                     updateDailyTool(tagTool.dataset.toolID, {
@@ -767,6 +855,7 @@
          * 打开添加新应用弹窗
          */
         function openPlusDailyToolModal() {
+            if (typeof assertWriteLock === 'function' && !assertWriteLock()) return;
             const callbackPlusTool = (formDataTool) => {
                 if (!formDataTool.url || !formDataTool.url.trim()) {
                     alert("请填写有效的应用 URL");
@@ -804,6 +893,7 @@
          * 打开新建应用 Tab 分类弹窗
          */
         function openCreateAppTabModal() {
+            if (typeof assertWriteLock === 'function' && !assertWriteLock()) return;
             const schema = [
                 { "name": "tabName", "label": "分类名称", "type": "string", "placeholder": "请输入分类 Tab 名称..." }
             ];
@@ -833,10 +923,12 @@
 
             ensureDefaultAppShutterTabs();
 
+            const editable = typeof canWriteData === 'function' ? canWriteData() : false;
+
             gAppShutterTabs.forEach(tab => {
                 const tabItem = document.createElement('div');
                 tabItem.className = `app-tab-item ${tab.id === currentActiveAppTabId ? 'active' : ''}`;
-                tabItem.draggable = true;
+                tabItem.draggable = editable;
                 tabItem.dataset.tabId = tab.id;
                 
                 const nameSpan = document.createElement('span');
@@ -868,6 +960,10 @@
 
                 // HTML5 拖拽事件 - 调整 Tab 标签顺序
                 tabItem.addEventListener('dragstart', (e) => {
+                    if (typeof canWriteData === 'function' && !canWriteData()) {
+                        e.preventDefault();
+                        return;
+                    }
                     draggedTabId = tab.id;
                     e.dataTransfer.effectAllowed = 'move';
                     e.dataTransfer.setData('text/plain', tab.id);
@@ -1083,6 +1179,202 @@
             };
         }
 
+        // 全局锁 UI 控制与弹窗
+        let tippyGlobalLockInstance = null;
+        let isLockActionBusy = false;
+
+        const SVG_ICON_LOCKED = '<path fill="currentColor" d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2s2 .9 2 2s-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1c1.71 0 3.1 1.39 3.1 3.1v2z"/>';
+        const SVG_ICON_UNLOCKED = '<path fill="currentColor" d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h2c0-1.66 1.34-3 3-3s3 1.34 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2s-2 .9-2 2s.9 2 2 2z"/>';
+
+        function formatLockDuration(ts) {
+            if (!ts) return '刚刚';
+            const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+            if (diffSec < 60) return `${diffSec} 秒前`;
+            const diffMin = Math.floor(diffSec / 60);
+            if (diffMin < 60) return `${diffMin} 分钟前`;
+            return `${Math.floor(diffMin / 60)} 小时前`;
+        }
+
+        function updateGlobalLockUI(info) {
+            if (!info) return;
+            const isEditable = Boolean(info.canEdit);
+            document.body.classList.toggle('mode-readonly', !isEditable);
+            document.body.classList.toggle('mode-editable', isEditable);
+
+            // 更新 Tab 拖拽能力
+            document.querySelectorAll('.app-tab-item').forEach(el => {
+                el.draggable = isEditable;
+            });
+
+            const btn = document.getElementById('idBTNGlobalLock');
+            const iconSvg = document.getElementById('idBTNGlobalLockIcon');
+            const badge = document.getElementById('idGlobalLockBadge');
+            let tooltipText = '当前只读 · 点击获取全局编辑锁';
+
+            if (btn && iconSvg) {
+                btn.classList.remove('lock-state-free', 'lock-state-editing', 'lock-state-other', 'lock-state-offline');
+                if (info.mode === 'editing') {
+                    btn.classList.add('lock-state-editing');
+                    iconSvg.style.color = '#059669';
+                    iconSvg.innerHTML = SVG_ICON_LOCKED;
+                    tooltipText = `本机已持有全局编辑锁（${info.myDeviceName}）· 点击保存并解锁`;
+                } else if (info.mode === 'readonly_locked') {
+                    btn.classList.add('lock-state-other');
+                    iconSvg.style.color = '#d97706';
+                    iconSvg.innerHTML = SVG_ICON_LOCKED;
+                    const holder = (info.lock && info.lock.holderDevice) ? info.lock.holderDevice : '其他设备';
+                    tooltipText = `正由「${holder}」编辑中（只读）· 点击查看或强制接管`;
+                } else if (info.mode === 'offline') {
+                    btn.classList.add('lock-state-offline');
+                    iconSvg.style.color = '#9ca3af';
+                    iconSvg.innerHTML = SVG_ICON_UNLOCKED;
+                    tooltipText = '网络已断开 · 当前仅支持只读浏览';
+                } else {
+                    btn.classList.add('lock-state-free');
+                    iconSvg.style.color = '#4b5563';
+                    iconSvg.innerHTML = SVG_ICON_UNLOCKED;
+                    tooltipText = '当前为只读模式 · 点击获取全局编辑锁';
+                }
+            }
+
+            if (tippyGlobalLockInstance) {
+                tippyGlobalLockInstance.setContent(tooltipText);
+            }
+
+            if (badge) {
+                if (info.mode === 'editing') {
+                    badge.className = 'text-xs font-semibold px-2.5 py-1 rounded-full border transition-all cursor-pointer bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100';
+                    badge.textContent = `🔓 编辑中 (${info.myDeviceName}) · 点击释放锁`;
+                } else if (info.mode === 'readonly_locked') {
+                    const holder = (info.lock && info.lock.holderDevice) ? info.lock.holderDevice : '其他设备';
+                    badge.className = 'text-xs font-semibold px-2.5 py-1 rounded-full border transition-all cursor-pointer bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100';
+                    badge.textContent = `🔒 只读 · 由 ${holder} 锁定（点击接管）`;
+                } else if (info.mode === 'offline') {
+                    badge.className = 'text-xs font-semibold px-2.5 py-1 rounded-full border transition-all cursor-not-allowed bg-gray-100 text-gray-400 border-gray-200';
+                    badge.textContent = '⚠️ 离线只读模式';
+                } else {
+                    badge.className = 'text-xs font-semibold px-2.5 py-1 rounded-full border transition-all cursor-pointer bg-gray-100 text-gray-600 border-gray-200 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200';
+                    badge.textContent = '🔒 只读模式 · 点击解锁编辑';
+                }
+            }
+        }
+
+        function openLockConflictModal(holderLock) {
+            const existing = document.getElementById('idGlobalLockConflictModal');
+            if (existing) existing.remove();
+
+            const holderName = (holderLock && holderLock.holderDevice) ? holderLock.holderDevice : '其他设备';
+            const lockedSince = holderLock ? formatLockDuration(holderLock.lockedAt) : '未知';
+            const myDevice = window.gGlobalLock ? window.gGlobalLock.deviceName : '';
+
+            const modal = document.createElement('div');
+            modal.id = 'idGlobalLockConflictModal';
+            modal.className = 'fixed inset-0 bg-gray-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4';
+            modal.innerHTML = `
+                <div class="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden border border-gray-100">
+                    <div class="px-6 py-4 border-b border-gray-100 flex items-center justify-between bg-amber-50/60">
+                        <div class="flex items-center gap-2">
+                            <span class="text-lg">🔒</span>
+                            <h3 class="font-bold text-gray-800 text-base">全局编辑锁正被占用</h3>
+                        </div>
+                        <button type="button" id="idBTNCloseLockModal" class="text-gray-400 hover:text-gray-600 p-1 rounded-lg">
+                            <i class="fas fa-times"></i>
+                        </button>
+                    </div>
+                    <div class="p-6 space-y-4 text-sm text-gray-600">
+                        <div class="bg-amber-50 border border-amber-200/80 rounded-xl p-3.5 space-y-1">
+                            <div><span class="text-gray-500">当前持有设备：</span><strong class="text-gray-800">${holderName}</strong></div>
+                            <div><span class="text-gray-500">上锁时间：</span><strong class="text-gray-800">${lockedSince}</strong></div>
+                        </div>
+                        <p class="text-xs text-gray-500 leading-relaxed">
+                            为避免多端同时修改导致数据冲突，同一时间只允许一个客户端写入数据。如果你确认另一台设备已不再编辑，可以选择「强制接管」——原设备将立即自动切换为只读模式。
+                        </p>
+                        <div class="pt-1">
+                            <label class="block text-xs font-semibold text-gray-500 mb-1">本机设备名称（便于多端识别）</label>
+                            <input type="text" id="idInputMyDeviceName" value="${myDevice}" class="w-full px-3 py-1.5 text-xs border border-gray-300 rounded-lg outline-none focus:border-indigo-500" placeholder="例如：家里的 Mac / 公司电脑">
+                        </div>
+                    </div>
+                    <div class="px-6 py-3.5 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-2">
+                        <button type="button" id="idBTNKeepReadOnly" class="px-4 py-2 rounded-xl text-gray-600 font-semibold text-xs bg-white border border-gray-200 hover:bg-gray-100">
+                            保持只读
+                        </button>
+                        <button type="button" id="idBTNForceTakeover" class="px-4 py-2 rounded-xl text-white font-bold text-xs shadow-sm bg-amber-600 hover:bg-amber-700 transition-colors">
+                            强制接管编辑权
+                        </button>
+                    </div>
+                </div>
+            `;
+
+            document.body.appendChild(modal);
+
+            const closeModal = () => modal.remove();
+            modal.querySelector('#idBTNCloseLockModal').onclick = closeModal;
+            modal.querySelector('#idBTNKeepReadOnly').onclick = closeModal;
+            modal.querySelector('#idBTNForceTakeover').onclick = async () => {
+                const nameInput = modal.querySelector('#idInputMyDeviceName');
+                if (nameInput && nameInput.value.trim() && window.gGlobalLock) {
+                    window.gGlobalLock.setDeviceName(nameInput.value.trim());
+                }
+                closeModal();
+                isLockActionBusy = true;
+                try {
+                    const res = await window.gGlobalLock.forceTakeover();
+                    if (res.ok) {
+                        if (typeof asyncRefreshRemoteAfterLock === 'function') {
+                            await asyncRefreshRemoteAfterLock();
+                        }
+                        if (typeof window.showSentryToast === 'function') {
+                            window.showSentryToast('已强制接管全局编辑锁，当前可修改数据', 'success');
+                        }
+                    }
+                } finally {
+                    isLockActionBusy = false;
+                }
+            };
+        }
+
+        async function handleGlobalLockToggle() {
+            if (!window.gGlobalLock || isLockActionBusy) return;
+            const info = window.gGlobalLock.getLockInfo();
+
+            if (info.mode === 'offline') {
+                if (typeof window.showSentryToast === 'function') {
+                    window.showSentryToast('当前处于离线状态，仅支持只读浏览', 'warning');
+                }
+                return;
+            }
+
+            isLockActionBusy = true;
+            try {
+                if (info.mode === 'editing') {
+                    const res = await window.gGlobalLock.releaseLock({
+                        beforeRelease: typeof flushPendingSyncBeforeUnlock === 'function'
+                            ? flushPendingSyncBeforeUnlock
+                            : null
+                    });
+                    if (res.ok && typeof window.showSentryToast === 'function') {
+                        window.showSentryToast('已保存并释放全局编辑锁，切换为只读模式', 'info');
+                    }
+                } else if (info.mode === 'readonly_locked') {
+                    openLockConflictModal(info.lock);
+                } else {
+                    const res = await window.gGlobalLock.acquireLock();
+                    if (res.ok) {
+                        if (typeof asyncRefreshRemoteAfterLock === 'function') {
+                            await asyncRefreshRemoteAfterLock();
+                        }
+                        if (typeof window.showSentryToast === 'function') {
+                            window.showSentryToast('已获取全局编辑锁，现在可以修改数据', 'success');
+                        }
+                    } else if (res.reason === 'locked_by_other') {
+                        openLockConflictModal(res.holder);
+                    }
+                }
+            } finally {
+                isLockActionBusy = false;
+            }
+        }
+
         // 初始化应用
         document.addEventListener('DOMContentLoaded', async () => {
             // 加载本地与云端数据
@@ -1095,9 +1387,26 @@
             tippy('#idBTNHome', { content: '返回智能工作台' });
             tippy('#idBTNDisplayTodos', { content: '待办任务清单' });
             tippy('#idBTNDisplayDailyTools', { content: '应用导航桌面' });
-            tippy('#idBTNSaveChange', { content: '保存并同步数据' });
+            const lockTippyArr = tippy('#idBTNGlobalLock', { content: '当前为只读模式 · 点击获取全局编辑锁' });
+            tippyGlobalLockInstance = Array.isArray(lockTippyArr) ? lockTippyArr[0] : lockTippyArr;
+            tippy('#idBTNSaveChange', { content: '保存并同步数据（需先获取编辑锁）' });
             tippy('#idBTNFreshData', { content: '刷新数据' });
             tippy('#idBTNSetting', { content: '桌面组件设置' });
+
+            // 初始化全局锁 UI 状态并监听实时变化
+            if (window.gGlobalLock) {
+                updateGlobalLockUI(window.gGlobalLock.getLockInfo());
+            }
+            window.addEventListener('globalLockChanged', (e) => {
+                updateGlobalLockUI(e.detail);
+            });
+
+            // 绑定全局锁按钮与状态胶囊点击事件
+            document.getElementById('idBTNGlobalLock').addEventListener('click', handleGlobalLockToggle);
+            const lockBadge = document.getElementById('idGlobalLockBadge');
+            if (lockBadge) {
+                lockBadge.addEventListener('click', handleGlobalLockToggle);
+            }
 
             // 绑定顶部按钮点击事件
             document.getElementById('idBTNHome').addEventListener('click', () => {

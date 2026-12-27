@@ -16,6 +16,9 @@ let database = null;
 let isSyncing = false;
 let isListening = false;
 let nextSyncPackage = null;
+let hasWriteLock = false;
+let activeSessionId = null;
+let activeFencingToken = 0;
 
 // Handle messages from main thread
 self.onmessage = async function(e) {
@@ -25,6 +28,16 @@ self.onmessage = async function(e) {
     switch (msg.type) {
         case 'INIT_CONFIG':
             initFirebase(msg.config);
+            break;
+
+        case 'SET_LOCK_STATE':
+            hasWriteLock = Boolean(msg.hasWriteLock);
+            activeSessionId = msg.sessionId || null;
+            activeFencingToken = typeof msg.fencingToken === 'number' ? msg.fencingToken : 0;
+            if (!hasWriteLock) {
+                // 失去编辑锁时立即丢弃排队中的待写数据包，防止脑裂覆盖
+                nextSyncPackage = null;
+            }
             break;
 
         case 'FETCH_REMOTE':
@@ -104,6 +117,14 @@ async function fetchRemoteData() {
 }
 
 async function handleSyncPending(dataPackage) {
+    if (!hasWriteLock) {
+        self.postMessage({
+            type: 'SYNC_ABORTED',
+            syncId: dataPackage ? dataPackage.syncId : 0,
+            reason: 'NO_WRITE_LOCK'
+        });
+        return;
+    }
     if (isSyncing) {
         // 当已有同步正在进行时，排队缓存最新的数据包，严禁直接丢弃！
         nextSyncPackage = dataPackage;
@@ -115,6 +136,20 @@ async function handleSyncPending(dataPackage) {
 async function executeSync(dataPackage) {
     if (!database) {
         postStatus('ERROR', 'Firebase not initialized in worker');
+        self.postMessage({
+            type: 'SYNC_ABORTED',
+            syncId: dataPackage ? dataPackage.syncId : 0,
+            reason: 'NO_DB'
+        });
+        return;
+    }
+
+    if (!hasWriteLock || !activeSessionId || (dataPackage.fencingToken && dataPackage.fencingToken !== activeFencingToken)) {
+        self.postMessage({
+            type: 'SYNC_ABORTED',
+            syncId: dataPackage ? dataPackage.syncId : 0,
+            reason: 'LOCK_STALE'
+        });
         return;
     }
 
@@ -122,6 +157,22 @@ async function executeSync(dataPackage) {
     postStatus('SYNCING', 'Syncing local changes to server...');
 
     try {
+        // 写入前向远端二次确认全局锁归属，防止网络延迟导致的过期写包覆盖新持有者
+        const lockSnap = await database.ref('PortalLock/sessionId').once('value');
+        const remoteHolderSession = lockSnap.val();
+        if (remoteHolderSession !== activeSessionId) {
+            isSyncing = false;
+            hasWriteLock = false;
+            nextSyncPackage = null;
+            postStatus('SYNCED', '未持有全局编辑锁，已中止写入');
+            self.postMessage({
+                type: 'SYNC_ABORTED',
+                syncId: dataPackage.syncId,
+                reason: 'LOCK_MISMATCH'
+            });
+            return;
+        }
+
         const { jsonFolders, jsonMustHave, Bookmarks, appShutterTabs, kanbanTasks, flags, syncId } = dataPackage;
 
         const promises = [];
@@ -161,23 +212,32 @@ async function executeSync(dataPackage) {
             timestamp: Date.now()
         });
 
-        // 检查是否有排队的后续数据包，如有立即自动执行无缝同步
-        if (nextSyncPackage) {
+        // 检查是否有排队的后续数据包，如有且仍持锁则立即自动执行无缝同步
+        if (nextSyncPackage && hasWriteLock) {
             const nextData = nextSyncPackage;
             nextSyncPackage = null;
             await executeSync(nextData);
+        } else {
+            nextSyncPackage = null;
         }
 
     } catch (err) {
         isSyncing = false;
         console.error("Worker sync failed:", err);
         postStatus('ERROR', 'Server sync failed: ' + err.message);
+        self.postMessage({
+            type: 'SYNC_ABORTED',
+            syncId: dataPackage ? dataPackage.syncId : 0,
+            reason: 'ERROR'
+        });
 
-        // 出错后若有后续数据包，继续尝试执行
-        if (nextSyncPackage) {
+        // 出错后若有后续数据包且仍持锁，继续尝试执行
+        if (nextSyncPackage && hasWriteLock) {
             const nextData = nextSyncPackage;
             nextSyncPackage = null;
             await executeSync(nextData);
+        } else {
+            nextSyncPackage = null;
         }
     }
 }

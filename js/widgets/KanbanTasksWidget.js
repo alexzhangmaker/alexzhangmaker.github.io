@@ -54,7 +54,7 @@ class KanbanTasksWidget extends BaseWidget {
 
         // 行 2：添加任务部分的 UI 组件
         const row2 = document.createElement('div');
-        row2.className = "w-full min-w-0 bg-white rounded-2xl shadow-sm border-2 border-dashed border-indigo-200 p-2.5 px-4 flex items-center justify-between gap-3";
+        row2.className = "kanban-add-row w-full min-w-0 bg-white rounded-2xl shadow-sm border-2 border-dashed border-indigo-200 p-2.5 px-4 flex items-center justify-between gap-3";
         row2.innerHTML = `
             <div class="flex items-center gap-2 flex-1 min-w-0">
                 <span class="text-lg">✍️</span>
@@ -175,7 +175,7 @@ class KanbanTasksWidget extends BaseWidget {
             </div>
             <div class="border-t border-dashed border-gray-100 pt-2 flex items-center justify-between gap-2 text-xs">
                 <span class="text-gray-400 truncate max-w-[130px]" title="${task.memo || ''}">${task.memo || '无备注'}</span>
-                <div class="flex items-center gap-1 flex-shrink-0">
+                <div class="kanban-memo-editor flex items-center gap-1 flex-shrink-0">
                     <input type="text" placeholder="添加备注..." class="input-memo text-[11px] border border-gray-200 rounded px-2 py-0.5 w-20 outline-none focus:border-indigo-400">
                     <button class="btn-save-memo text-xs text-indigo-500 hover:text-indigo-700 bg-indigo-50 w-5 h-5 rounded-full flex items-center justify-center font-bold flex-shrink-0">+</button>
                 </div>
