@@ -136,14 +136,18 @@
             this.currentLock = null;
             this.isConnected = typeof navigator !== 'undefined' ? navigator.onLine : true;
             this.isFirebaseConnected = false;
-            this.hasEverConnected = false;
             this.isInitialized = false;
             this.isReleasingIntentional = false;
             this.wasHeldByMe = false;
 
             this.heartbeatTimer = null;
             this.expiryCheckTimer = null;
+            this.disconnectGraceTimer = null;
             this.lastActivityAt = Date.now();
+        }
+
+        isBrowserOffline() {
+            return typeof navigator !== 'undefined' && navigator.onLine === false;
         }
 
         ensureInitialized() {
@@ -161,44 +165,43 @@
             this.lockRef = this.db.ref(LOCK_PATH);
             this.connectedRef = this.db.ref('.info/connected');
             this.isInitialized = true;
+            this.isConnected = !this.isBrowserOffline();
 
-            // 监听 Firebase RTDB 实时连接状态
-            // 注意：Firebase 初次订阅 .info/connected 时会立刻同步回调 false（握手尚未完成），
-            // 不能把初始握手阶段误判为“离线状态”，仅在浏览器离线或已连接后掉线时才判定离线。
+            console.log('[GlobalLock] 初始化完成, sessionId =', this.sessionId);
+
+            // 监听 Firebase RTDB 实时连接状态：
+            // 不把 .info/connected 的初始/瞬时 false 判定为离线阻塞抢锁，
+            // 仅在持锁状态下断连超过宽限期（5秒）时自动降级为只读，防止脑裂。
             this.connectedRef.on('value', (snap) => {
                 const connected = snap.val() === true;
-                const prevConnected = this.isConnected;
                 this.isFirebaseConnected = connected;
+                console.log('[GlobalLock] Firebase .info/connected =', connected);
 
                 if (connected) {
-                    this.hasEverConnected = true;
+                    if (this.disconnectGraceTimer) {
+                        clearTimeout(this.disconnectGraceTimer);
+                        this.disconnectGraceTimer = null;
+                    }
                     this.isConnected = true;
-                } else {
-                    const browserOffline = (typeof navigator !== 'undefined' && navigator.onLine === false);
-                    if (browserOffline || this.hasEverConnected) {
-                        this.isConnected = false;
-                        if (this.wasHeldByMe) {
-                            // 断线时，服务端可能触发 onDisconnect，本地立即停止编辑权限避免脑裂
+                    this.emitStateChange();
+                } else if (this.wasHeldByMe && !this.disconnectGraceTimer) {
+                    this.disconnectGraceTimer = setTimeout(() => {
+                        this.disconnectGraceTimer = null;
+                        if (!this.isFirebaseConnected && this.wasHeldByMe) {
                             this.stopHeartbeat();
                             this.wasHeldByMe = false;
-                            showToast('网络连接断开，已自动切换为只读模式', 'warning');
+                            showToast('与云端连接断开，已自动切换为只读模式', 'warning');
                             window.dispatchEvent(new CustomEvent('globalLockLost', {
                                 detail: { reason: 'disconnected' }
                             }));
+                            this.emitStateChange();
                         }
-                    }
-                }
-
-                if (prevConnected !== this.isConnected) {
-                    this.emitStateChange();
+                    }, 5000);
                 }
             });
 
             // 监听全局锁节点变化
             this.lockRef.on('value', (snap) => {
-                this.hasEverConnected = true;
-                this.isFirebaseConnected = true;
-                this.isConnected = true;
                 const lockData = snap.val();
                 this.handleRemoteLockSnapshot(lockData);
             }, (err) => {
@@ -312,8 +315,11 @@
         }
 
         getLockInfo() {
+            const offline = this.isBrowserOffline();
+            this.isConnected = !offline;
+
             let mode = 'readonly_free';
-            if (!this.isConnected) {
+            if (offline) {
                 mode = 'offline';
             } else if (this.isHeldByMe()) {
                 mode = 'editing';
@@ -356,7 +362,7 @@
         }
 
         async acquireLock() {
-            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            if (this.isBrowserOffline()) {
                 showToast('当前处于离线状态，无法获取云端全局编辑锁', 'error');
                 return { ok: false, reason: 'offline' };
             }
@@ -365,8 +371,13 @@
                 return { ok: false, reason: 'not_initialized' };
             }
 
+            if (this.db && typeof this.db.goOnline === 'function') {
+                try { this.db.goOnline(); } catch (e) {}
+            }
+
             const now = Date.now();
             this.lastActivityAt = now;
+            console.log('[GlobalLock] 正在向 Firebase 请求全局编辑锁...');
 
             try {
                 const result = await this.withTimeout(this.lockRef.transaction((current) => {
@@ -389,7 +400,6 @@
                     return;
                 }));
 
-                this.hasEverConnected = true;
                 this.isFirebaseConnected = true;
                 this.isConnected = true;
 
@@ -400,11 +410,13 @@
                     await this.lockRef.onDisconnect().remove();
                     this.startHeartbeat();
                     this.emitStateChange();
+                    console.log('[GlobalLock] 获取全局编辑锁成功:', lockVal);
                     return { ok: true, lock: lockVal };
                 } else {
                     const holder = result.snapshot.val();
                     this.currentLock = holder;
                     this.emitStateChange();
+                    console.log('[GlobalLock] 锁已被其他设备占用:', holder);
                     return { ok: false, reason: 'locked_by_other', holder };
                 }
             } catch (err) {
@@ -415,7 +427,7 @@
         }
 
         async forceTakeover() {
-            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            if (this.isBrowserOffline()) {
                 showToast('当前处于离线状态，无法强制接管编辑锁', 'error');
                 return { ok: false, reason: 'offline' };
             }
@@ -424,8 +436,13 @@
                 return { ok: false, reason: 'not_initialized' };
             }
 
+            if (this.db && typeof this.db.goOnline === 'function') {
+                try { this.db.goOnline(); } catch (e) {}
+            }
+
             const now = Date.now();
             this.lastActivityAt = now;
+            console.log('[GlobalLock] 正在向 Firebase 请求强制接管全局编辑锁...');
 
             try {
                 const result = await this.withTimeout(this.lockRef.transaction((current) => {
@@ -441,7 +458,6 @@
                     };
                 }));
 
-                this.hasEverConnected = true;
                 this.isFirebaseConnected = true;
                 this.isConnected = true;
 
@@ -452,6 +468,7 @@
                     await this.lockRef.onDisconnect().remove();
                     this.startHeartbeat();
                     this.emitStateChange();
+                    console.log('[GlobalLock] 强制接管成功:', lockVal);
                     return { ok: true, lock: lockVal };
                 }
                 return { ok: false, reason: 'aborted' };
