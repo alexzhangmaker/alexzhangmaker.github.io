@@ -49,9 +49,12 @@ if (typeof firebase !== 'undefined' && firebase.apps && !firebase.apps.length) {
 }
 const database = typeof firebase !== 'undefined' && firebase.database ? firebase.database() : null;
 
-// Background Web Worker 实例
+// Background Web Worker 实例（仅用于只读态实时订阅，写入统一走主线程同连接原子更新）
 let syncWorker = null;
-let syncCompletionResolvers = [];
+let isCloudWriteInFlight = false;
+let hasQueuedCloudWrite = false;
+let activeCloudWritePromise = null;
+let lastCloudWriteError = null;
 
 /**
  * 检查当前客户端是否持有全局编辑锁
@@ -88,71 +91,168 @@ function syncLockStateToWorker() {
     });
 }
 
-function resolveSyncWaiters() {
-    const waiters = syncCompletionResolvers.splice(0, syncCompletionResolvers.length);
-    waiters.forEach(fn => {
-        try { fn(); } catch (e) {}
-    });
-}
-
 /**
- * 释放锁前确保本地待同步修改已全部落库
+ * 在主线程同一 Firebase 连接上执行单次原子更新（彻底消除多路径 .set 撕裂与双连接竞态）
  */
-async function flushPendingSyncBeforeUnlock() {
-    if (!canWriteData() || !syncWorker) return;
-    if (!flagDailyToolChanged &&
-        pendingToolEdits.size === 0 &&
-        pendingToolDeletions.size === 0 &&
-        pendingTabEdits.size === 0 &&
-        pendingTabDeletions.size === 0) {
-        return;
+async function flushCloudWriteQueue() {
+    if (activeCloudWritePromise) {
+        hasQueuedCloudWrite = true;
+        return activeCloudWritePromise;
     }
 
-    await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-            resolve();
-        }, 5000);
-        syncCompletionResolvers.push(() => {
-            clearTimeout(timer);
-            resolve();
-        });
-        persistLocalAndSync({ forceAll: true });
-    });
+    activeCloudWritePromise = (async () => {
+        lastCloudWriteError = null;
+        do {
+            hasQueuedCloudWrite = false;
+
+            if (!canWriteData() || !database) {
+                console.warn('[DataAPI] 未持有全局编辑锁或数据库未就绪，停止云端写入');
+                break;
+            }
+
+            const lockInfo = window.gGlobalLock.getLockInfo();
+            const mySessionId = lockInfo.mySessionId;
+            const myFencingToken = lockInfo.fencingToken;
+
+            const payload = {
+                jsonMustHave: gDialyTools,
+                appShutterTabs: gAppShutterTabs,
+                kanbanTasks: gKanbanTasks,
+                _meta: {
+                    updatedAt: Date.now(),
+                    updatedBy: lockInfo.myDeviceName || 'Unknown',
+                    sessionId: mySessionId,
+                    fencingToken: myFencingToken
+                }
+            };
+
+            isCloudWriteInFlight = true;
+            updateSaveIconStatus('SYNCING');
+
+            try {
+                // 写入前在主线程同一连接上确认锁仍归本机所有
+                const lockSnap = await database.ref('PortalLock/sessionId').once('value');
+                if (lockSnap.val() !== mySessionId) {
+                    throw new Error('全局编辑锁已失效或被其他设备接管，已中止写入');
+                }
+
+                // 单次原子多路径 update，保证 jsonMustHave / appShutterTabs / kanbanTasks 一起生效
+                await database.ref('Portal').update(payload);
+
+                // 同步成功后更新本地 IndexedDB 缓存
+                if (window.dbStorage) {
+                    try {
+                        await window.dbStorage.saveLocalAppState({
+                            jsonMustHave: gDialyTools,
+                            appShutterTabs: gAppShutterTabs,
+                            kanbanTasks: gKanbanTasks
+                        });
+                    } catch (e) {
+                        console.error("IndexedDB 保存失败:", e);
+                    }
+                }
+
+                // 仅当没有新的排队写入时才清除脏标记
+                if (!hasQueuedCloudWrite) {
+                    flagDailyToolChanged = false;
+                    pendingToolEdits.clear();
+                    pendingToolDeletions.clear();
+                    pendingTabEdits.clear();
+                    pendingTabDeletions.clear();
+                    updateSaveIconStatus('SYNCED');
+                }
+                console.log('[DataAPI] 云端原子同步成功, fencingToken =', myFencingToken);
+            } catch (err) {
+                lastCloudWriteError = err;
+                console.error('[DataAPI] 云端原子同步失败:', err);
+                updateSaveIconStatus('ERROR');
+                throw err;
+            } finally {
+                isCloudWriteInFlight = false;
+            }
+        } while (hasQueuedCloudWrite && canWriteData());
+    })();
+
+    try {
+        await activeCloudWritePromise;
+    } finally {
+        activeCloudWritePromise = null;
+    }
 }
 
 /**
- * 获取锁成功后立即拉取一次云端最新数据，确保基于最新版本开始编辑
+ * 释放锁前确保所有本地修改已真实写入 Firebase 并收到服务端 ACK
+ * 若写入失败则抛出异常，阻止释放锁，避免修改丢失
+ */
+async function flushPendingSyncBeforeUnlock() {
+    if (!canWriteData()) return;
+
+    // 如果有正在进行的写入，或仍有未落库的脏修改，必须等待最终一次原子同步完成
+    if (activeCloudWritePromise) {
+        await activeCloudWritePromise;
+    }
+
+    const hasDirty = flagDailyToolChanged ||
+                     pendingToolEdits.size > 0 ||
+                     pendingToolDeletions.size > 0 ||
+                     pendingTabEdits.size > 0 ||
+                     pendingTabDeletions.size > 0 ||
+                     lastCloudWriteError !== null;
+
+    if (hasDirty) {
+        await flushCloudWriteQueue();
+    }
+}
+
+/**
+ * 获取锁成功后立即从 Firebase REST 端点拉取最新权威快照（绕过 SDK 本地旧缓存），
+ * 确保本次编辑一定基于云端最新版本开始。
  */
 async function asyncRefreshRemoteAfterLock() {
-    if (!database) return;
+    let jsonPortal = null;
     try {
-        const snapshot = await database.ref('Portal').once('value');
-        const jsonPortal = snapshot.val();
-        if (jsonPortal) {
-            gDialyTools = sanitizeArray(jsonPortal.jsonMustHave);
-            gAppShutterTabs = sanitizeArray(jsonPortal.appShutterTabs);
-            ensureDefaultAppShutterTabs();
-            if (jsonPortal.kanbanTasks) {
-                gKanbanTasks = sanitizeArray(jsonPortal.kanbanTasks);
-            }
-            flagDailyToolChanged = false;
-            pendingToolEdits.clear();
-            pendingToolDeletions.clear();
-            pendingTabEdits.clear();
-            pendingTabDeletions.clear();
-
-            if (window.dbStorage) {
-                await window.dbStorage.saveLocalAppState({
-                    jsonMustHave: gDialyTools,
-                    appShutterTabs: gAppShutterTabs,
-                    kanbanTasks: gKanbanTasks
-                });
-            }
-            updateSaveIconStatus('SYNCED');
-            window.dispatchEvent(new CustomEvent('appDataUpdated'));
+        const restUrl = `${firebaseConfig.databaseURL.replace(/\/$/, '')}/Portal.json?t=${Date.now()}`;
+        const resp = await fetch(restUrl, { cache: 'no-store' });
+        if (resp.ok) {
+            jsonPortal = await resp.json();
         }
-    } catch (err) {
-        console.error("获取锁后刷新远端数据失败:", err);
+    } catch (e) {
+        console.warn('[DataAPI] REST 拉取最新快照失败，降级使用 SDK once:', e);
+    }
+
+    if (!jsonPortal && database) {
+        try {
+            const snapshot = await database.ref('Portal').once('value');
+            jsonPortal = snapshot.val();
+        } catch (err) {
+            console.error("获取锁后刷新远端数据失败:", err);
+        }
+    }
+
+    if (jsonPortal) {
+        gDialyTools = sanitizeArray(jsonPortal.jsonMustHave);
+        gAppShutterTabs = sanitizeArray(jsonPortal.appShutterTabs);
+        ensureDefaultAppShutterTabs();
+        if (jsonPortal.kanbanTasks) {
+            gKanbanTasks = sanitizeArray(jsonPortal.kanbanTasks);
+            window.gKanbanTasks = gKanbanTasks;
+        }
+        flagDailyToolChanged = false;
+        pendingToolEdits.clear();
+        pendingToolDeletions.clear();
+        pendingTabEdits.clear();
+        pendingTabDeletions.clear();
+
+        if (window.dbStorage) {
+            await window.dbStorage.saveLocalAppState({
+                jsonMustHave: gDialyTools,
+                appShutterTabs: gAppShutterTabs,
+                kanbanTasks: gKanbanTasks
+            });
+        }
+        updateSaveIconStatus('SYNCED');
+        window.dispatchEvent(new CustomEvent('appDataUpdated'));
+        console.log('[DataAPI] 获取锁后已刷新最新云端权威快照');
     }
 }
 
@@ -168,13 +268,13 @@ window.addEventListener('globalLockChanged', () => {
 
 // 失去全局锁时清空未提交脏标记并拉取远端权威数据，彻底杜绝覆盖
 window.addEventListener('globalLockLost', () => {
+    hasQueuedCloudWrite = false;
     flagDailyToolChanged = false;
     pendingToolEdits.clear();
     pendingToolDeletions.clear();
     pendingTabEdits.clear();
     pendingTabDeletions.clear();
     syncLockStateToWorker();
-    resolveSyncWaiters();
     if (syncWorker) {
         syncWorker.postMessage({ type: 'FETCH_REMOTE' });
     }
@@ -184,7 +284,7 @@ function initSyncWorker() {
     if (syncWorker || typeof Worker === 'undefined') return;
 
     try {
-        syncWorker = new Worker('./js/syncWorker.js');
+        syncWorker = new Worker('./js/syncWorker.js?v=20261229-1');
 
         // 发送 Firebase 配置给 Worker
         syncWorker.postMessage({
@@ -195,45 +295,20 @@ function initSyncWorker() {
         // 同步当前锁状态给 Worker
         syncLockStateToWorker();
 
-        // 监听 Worker 的状态和数据变动消息
+        // 监听 Worker 的实时数据推送（仅在只读模式下生效）
         syncWorker.onmessage = async (e) => {
             const msg = e.data;
             if (!msg || !msg.type) return;
 
-            if (msg.type === 'SYNC_STATUS') {
-                updateSaveIconStatus(msg.status);
-            } else if (msg.type === 'SYNC_COMPLETE') {
-                // 仅当完成的同步版本号不小于当前最新修改版本时，才清除 dirty 标记
-                if (!msg.syncId || msg.syncId >= currentSyncId) {
-                    flagDailyToolChanged = false;
-                    pendingToolEdits.clear();
-                    pendingToolDeletions.clear();
-                    pendingTabEdits.clear();
-                    pendingTabDeletions.clear();
-                    updateSaveIconStatus('SYNCED');
-                }
-                resolveSyncWaiters();
-            } else if (msg.type === 'SYNC_ABORTED') {
-                resolveSyncWaiters();
-                if (msg.reason === 'LOCK_MISMATCH') {
-                    flagDailyToolChanged = false;
-                    pendingToolEdits.clear();
-                    pendingToolDeletions.clear();
-                    pendingTabEdits.clear();
-                    pendingTabDeletions.clear();
-                    if (syncWorker) {
-                        syncWorker.postMessage({ type: 'FETCH_REMOTE' });
-                    }
-                }
-            } else if (msg.type === 'REMOTE_DATA') {
+            if (msg.type === 'REMOTE_DATA') {
                 await handleRemoteDataUpdate(msg.data);
             }
         };
 
-        // 网络恢复在线时：仅拉取远端最新数据，严禁在未持锁状态下反向覆盖云端
+        // 网络恢复在线时：仅在只读模式下拉取远端最新数据，绝不反向覆盖云端
         window.addEventListener('online', () => {
-            console.log("网络恢复在线，拉取远端最新数据...");
-            if (syncWorker) {
+            if (!canWriteData() && syncWorker) {
+                console.log("网络恢复在线，拉取远端最新数据...");
                 syncWorker.postMessage({ type: 'FETCH_REMOTE' });
             }
         });
@@ -253,58 +328,46 @@ function updateSaveIconStatus(status) {
         svgElement.setAttribute('title', '数据已同步到本地与云端');
     } else if (status === 'SYNCING') {
         path.setAttribute('fill', color2Save);
-        svgElement.setAttribute('title', '后台正在同步到云端...');
+        svgElement.setAttribute('title', '正在同步到云端...');
     } else if (status === 'ERROR') {
         path.setAttribute('fill', '#EF4444');
-        svgElement.setAttribute('title', '网络波动，已保存在本地并自动重试');
+        svgElement.setAttribute('title', '云端同步失败，请点击保存重试');
     }
 }
 
 /**
- * 本地数据持久化并触发 Worker 后台同步
+ * 本地数据持久化并执行主线程原子云端同步
  */
 async function persistLocalAndSync(flags = {}) {
     if (!canWriteData()) {
         console.warn('[DataAPI] 未持有全局编辑锁，已拦截本次同步写入');
-        return;
+        return false;
     }
 
     currentSyncId++;
-    const thisSyncId = currentSyncId;
-    const fencingToken = window.gGlobalLock ? window.gGlobalLock.getFencingToken() : 0;
-
-    const dataPackage = {
-        syncId: thisSyncId,
-        fencingToken: fencingToken,
-        jsonMustHave: gDialyTools,
-        appShutterTabs: gAppShutterTabs,
-        kanbanTasks: gKanbanTasks
-    };
 
     // 1. 立即持久化到本地 IndexedDB
     if (window.dbStorage) {
         try {
-            await window.dbStorage.saveLocalAppState(dataPackage);
+            await window.dbStorage.saveLocalAppState({
+                jsonMustHave: gDialyTools,
+                appShutterTabs: gAppShutterTabs,
+                kanbanTasks: gKanbanTasks
+            });
         } catch (e) {
             console.error("IndexedDB 保存失败:", e);
         }
     }
 
-    // 2. 更新同步指示灯并通知 Worker
-    if (syncWorker) {
-        updateSaveIconStatus('SYNCING');
-        syncWorker.postMessage({
-            type: 'SYNC_PENDING',
-            data: {
-                ...dataPackage,
-                flags: {
-                    flagDailyToolChanged,
-                    ...flags
-                }
-            }
-        });
-    } else {
-        updateSaveIconStatus('SYNCED');
+    // 2. 通过主线程同一 Firebase 连接原子写入云端
+    try {
+        await flushCloudWriteQueue();
+        return true;
+    } catch (err) {
+        if (typeof window.showSentryToast === 'function') {
+            window.showSentryToast('云端同步失败: ' + err.message, 'error');
+        }
+        return false;
     }
 }
 
@@ -347,94 +410,29 @@ function sanitizeArray(val) {
 
 /**
  * 处理从 Firebase 实时推送回来的云端数据快照 (WebSocket on('value'))
- * 关键规则：
- * 1. 当本机无任何未同步修改（闲置浏览机器）时，云端即权威真理，直接应用云端全量数据，绝不向云端回写旧数据！
- * 2. 只有当本机确实存在明确未完成同步的增/删/改时，才以云端为底本叠加本地改动，彻底杜绝已删除卡片死灰复燃。
+ * 关键规则（单写多读全局锁模型）：
+ * 1. 当本机持有全局编辑锁时，本机是唯一权威写入者，直接忽略所有远端回声快照，
+ *    彻底杜绝写入过程中或网络延迟回声覆盖本地正在编辑的数据（包括看板与 Tab 顺序）！
+ * 2. 当本机处于只读模式时，云端即权威真理，直接应用云端全量数据，绝不回写云端！
  */
 async function handleRemoteDataUpdate(jsonPortal) {
     if (!jsonPortal) return;
 
-    const hasPendingChanges = flagDailyToolChanged || 
-                              pendingToolEdits.size > 0 || 
-                              pendingToolDeletions.size > 0 || 
-                              pendingTabEdits.size > 0 || 
-                              pendingTabDeletions.size > 0;
-
-    // 场景 A：本机没有未完成的本地修改（例如在另一台电脑上只是运行 app，或者已完成同步）
-    // 此时直接以云端数据为准，严禁任何形式的本地反向推送！
-    if (!hasPendingChanges) {
-        gDialyTools = sanitizeArray(jsonPortal.jsonMustHave);
-        gAppShutterTabs = sanitizeArray(jsonPortal.appShutterTabs);
-        ensureDefaultAppShutterTabs();
-
-        if (jsonPortal.kanbanTasks) {
-            gKanbanTasks = sanitizeArray(jsonPortal.kanbanTasks);
-        }
-
-        // 仅在本地持久化以备离线秒开，绝不回写云端
-        if (window.dbStorage) {
-            await window.dbStorage.saveLocalAppState({
-                jsonMustHave: gDialyTools,
-                appShutterTabs: gAppShutterTabs,
-                kanbanTasks: gKanbanTasks
-            });
-        }
-
-        updateSaveIconStatus('SYNCED');
-        window.dispatchEvent(new CustomEvent('appDataUpdated'));
+    // 持锁编辑期间：忽略远端推送回声，防止覆盖本地修改
+    if (canWriteData()) {
         return;
     }
 
-    // 场景 B：本机恰好处于离线编辑中或有待同步修改，以云端数据为底本做精准冲突合并
-    console.log("检测到本地存在待同步的修改，基于云端做精确增量叠加...");
-
-    const remoteTools = sanitizeArray(jsonPortal.jsonMustHave);
-    const toolMap = new Map();
-
-    // 1. 载入云端卡片，但跳过本机用户明确主动删除了的卡片
-    remoteTools.forEach(tool => {
-        if (tool && tool.id) {
-            if (!pendingToolDeletions.has(tool.id)) {
-                toolMap.set(tool.id, tool);
-            }
-        }
-    });
-
-    // 2. 叠加本机用户明确新增或更新的卡片
-    pendingToolEdits.forEach((localTool, toolId) => {
-        const remoteTool = toolMap.get(toolId);
-        if (remoteTool) {
-            const localTime = localTool.updatedAt || 0;
-            const remoteTime = remoteTool.updatedAt || 0;
-            if (localTime >= remoteTime) {
-                toolMap.set(toolId, localTool);
-            }
-        } else {
-            toolMap.set(toolId, localTool);
-        }
-    });
-
-    gDialyTools = Array.from(toolMap.values());
-
-    // 3. 合并 Tab 分类
-    const remoteTabs = sanitizeArray(jsonPortal.appShutterTabs);
-    const tabMap = new Map();
-    remoteTabs.forEach(t => {
-        if (t && t.id && !pendingTabDeletions.has(t.id)) {
-            tabMap.set(t.id, t);
-        }
-    });
-    pendingTabEdits.forEach((localTab, tabId) => {
-        tabMap.set(tabId, localTab);
-    });
-    gAppShutterTabs = Array.from(tabMap.values());
+    gDialyTools = sanitizeArray(jsonPortal.jsonMustHave);
+    gAppShutterTabs = sanitizeArray(jsonPortal.appShutterTabs);
     ensureDefaultAppShutterTabs();
 
     if (jsonPortal.kanbanTasks) {
         gKanbanTasks = sanitizeArray(jsonPortal.kanbanTasks);
+        window.gKanbanTasks = gKanbanTasks;
     }
 
-    // 保存合并后的最新状态并推送到云端
+    // 仅在本地持久化以备离线秒开，绝不回写云端
     if (window.dbStorage) {
         await window.dbStorage.saveLocalAppState({
             jsonMustHave: gDialyTools,
@@ -443,7 +441,7 @@ async function handleRemoteDataUpdate(jsonPortal) {
         });
     }
 
-    persistLocalAndSync();
+    updateSaveIconStatus('SYNCED');
     window.dispatchEvent(new CustomEvent('appDataUpdated'));
 }
 
@@ -661,9 +659,13 @@ async function asyncLoadAppData() {
  * 手动保存并同步数据
  */
 async function asyncSaveAppData() {
-    if (!assertWriteLock()) return;
+    if (!assertWriteLock()) return false;
     flagDailyToolChanged = true;
-    await persistLocalAndSync({ forceAll: true });
+    const ok = await persistLocalAndSync({ forceAll: true });
+    if (ok && typeof window.showSentryToast === 'function') {
+        window.showSentryToast('数据已成功保存并同步到云端', 'success');
+    }
+    return ok;
 }
 
 function normalizeUrl(url) {
